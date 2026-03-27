@@ -1,0 +1,53 @@
+/* Beds24 Admin Styles */
+
+/* Amenities Search & List */
+.beds24-amenities-search-container {
+    margin-bottom: 10px;
+}
+
+.beds24-amenities-search {
+    width: 100%;
+    padding: 6px 8px;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+}
+
+.beds24-amenities-list {
+    max-height: 200px;
+    overflow-y: auto;
+    border: 1px solid #ddd;
+    padding: 10px;
+    background: #f9f9f9;
+    border-radius: 4px;
+}
+
+.beds24-amenities-list label {
+    display: block;
+    margin-bottom: 5px;
+    cursor: pointer;
+}
+
+.beds24-amenities-list label:hover {
+    background: #eee;
+}
+
+.beds24-amenities-list label.hidden {
+    display: none;
+}
+
+/* Primary Amenities Selection */
+.beds24-primary-amenity-container {
+    margin-top: 15px;
+    padding-top: 15px;
+    border-top: 1px solid #eee;
+}
+
+.beds24-primary-amenity-container label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 5px;
+}
+
+.beds24-primary-amenity-container select {
+    width: 100%;
+}

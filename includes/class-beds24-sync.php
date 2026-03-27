@@ -56,11 +56,19 @@ class Beds24_Sync
 
 		check_admin_referer('beds24_manual_sync_nonce', 'beds24_nonce');
 
-		$sync_type = isset($_POST['sync_type']) ? sanitize_text_field($_POST['sync_type']) : 'listings';
+		// Supports both POST forms and GET links from admin pages.
+		$sync_type = isset($_REQUEST['sync_type']) ? sanitize_text_field( wp_unslash( $_REQUEST['sync_type'] ) ) : 'listings';
+		$beds24_post_id = isset( $_REQUEST['beds24_post_id'] ) ? absint( $_REQUEST['beds24_post_id'] ) : 0;
+		$force_replace = isset( $_REQUEST['beds24_force_replace'] ) ? (bool) absint( $_REQUEST['beds24_force_replace'] ) : false;
 
 		switch ($sync_type) {
 			case 'images':
-				$this->sync_images();
+				if ( $beds24_post_id > 0 ) {
+					$this->sync_images_for_listing( $beds24_post_id, $force_replace );
+				} else {
+					// Global sync keeps the existing behavior (best-effort incremental downloads).
+					$this->sync_images();
+				}
 				break;
 			case 'availability':
 				$this->sync_availability();
@@ -73,6 +81,88 @@ class Beds24_Sync
 
 		wp_redirect(admin_url('options-general.php?page=beds24-integration&sync=' . $sync_type . '_success'));
 		exit;
+	}
+
+	/**
+	 * Update availability for a single listing and store booked/unavailable dates.
+	 *
+	 * Stores into `reservation_dates` meta as:
+	 *   [ <unix_timestamp_for_date> => 99999 ]
+	 *
+	 * @param int  $post_id
+	 * @param bool $debug
+	 * @return bool
+	 */
+	public function update_availability_for_listing( $post_id, $debug = false ) {
+		$post_id = absint( $post_id );
+		if ( $post_id <= 0 ) {
+			return false;
+		}
+
+		$property_id = absint( get_post_meta( $post_id, 'beds24_property_id', true ) );
+		if ( $property_id <= 0 ) {
+			if ( $debug ) {
+				echo '<br>No Beds24 ID found for listing ID: ' . esc_html( (string) $post_id );
+			}
+			return false;
+		}
+
+		if ( $debug ) {
+			echo '<br>Checking availability for listing ID: ' . esc_html( (string) $post_id );
+			echo '<br>Listing has Beds24 ID: ' . esc_html( (string) $property_id );
+		}
+
+		$startDate = date( 'Y-m-d' );
+		$endDate   = date( 'Y-m-d', strtotime( '+1 year' ) );
+
+		$api      = new Beds24_API();
+		$response = $api->get_property_rooms_availability( $property_id, $startDate, $endDate );
+
+		if ( is_wp_error( $response ) ) {
+			if ( $debug ) {
+				echo '<br>Error: ' . esc_html( $response->get_error_message() );
+			}
+			return false;
+		}
+
+		$availability = array();
+		if ( is_array( $response ) ) {
+			if ( isset( $response[0]['availability'] ) && is_array( $response[0]['availability'] ) ) {
+				$availability = $response[0]['availability'];
+			} elseif ( isset( $response['availability'] ) && is_array( $response['availability'] ) ) {
+				$availability = $response['availability'];
+			}
+		}
+
+		if ( empty( $availability ) ) {
+			if ( $debug ) {
+				echo '<br>No availability data found for listing ID: ' . esc_html( (string) $post_id );
+			}
+			return false;
+		}
+
+		$booked_dates = array();
+		foreach ( $availability as $date => $is_available ) {
+			if ( empty( $is_available ) ) {
+				$timestamp = strtotime( (string) $date );
+				if ( $timestamp ) {
+					$booked_dates[ $timestamp ] = 99999;
+				}
+			}
+		}
+
+		$result = update_post_meta( $post_id, 'reservation_dates', $booked_dates );
+
+		if ( $debug ) {
+			if ( false === $result ) {
+				echo '<br>Error: Failed to update reservation dates for listing ID: ' . esc_html( (string) $post_id );
+			} else {
+				echo '<br>Updated reservation dates for listing ID: ' . esc_html( (string) $post_id );
+				echo '<br>Booked Dates: ' . wp_json_encode( $booked_dates );
+			}
+		}
+
+		return ( false !== $result );
 	}
 
 	/**
@@ -119,14 +209,202 @@ class Beds24_Sync
 			if (!is_wp_error($post_id)) {
 				update_post_meta($post_id, 'beds24_property_id', $property_id);
 				update_post_meta($post_id, 'beds24_raw_data', $property);
+				// Store Beds24 booking/pricing config in separate meta keys for easier editing in WP admin.
+				$primary_booking_config = $this->extract_primary_booking_config( $property );
+				update_post_meta( $post_id, 'beds24_primary_booking_config', $primary_booking_config );
 
 				if (isset($property['roomTypes']) && is_array($property['roomTypes'])) {
 					update_post_meta($post_id, 'beds24_room_types', $property['roomTypes']);
+				}
+
+				// Best-effort extraction of commonly used booking/pricing fields.
+				// If Beds24's response structure differs, the raw config is still saved in `beds24_primary_booking_config`
+				// and the admin UI can fall back to that.
+				$extracted = $this->extract_booking_pricing_fields( $primary_booking_config );
+				foreach ( $extracted as $meta_key => $meta_value ) {
+					if ( $meta_value !== null && $meta_value !== '' ) {
+						update_post_meta( $post_id, $meta_key, $meta_value );
+					}
 				}
 			}
 		}
 
 		return true;
+	}
+
+	/**
+	 * Extract first booking type config from a property payload.
+	 * We keep this conservative: if we can't locate bookingTypes, we return the first roomType.
+	 *
+	 * @param array $property Beds24 property payload
+	 * @return array|null
+	 */
+	private function extract_primary_booking_config( $property ) {
+		if ( empty( $property ) || ! is_array( $property ) ) {
+			return null;
+		}
+
+		$room_types = [];
+		if ( isset( $property['roomTypes'] ) && is_array( $property['roomTypes'] ) ) {
+			$room_types = $property['roomTypes'];
+		} elseif ( isset( $property['room_types'] ) && is_array( $property['room_types'] ) ) {
+			$room_types = $property['room_types'];
+		}
+
+		if ( empty( $room_types ) ) {
+			return null;
+		}
+
+		$room0 = isset( $room_types[0] ) && is_array( $room_types[0] ) ? $room_types[0] : null;
+		if ( ! $room0 ) {
+			return null;
+		}
+
+		if ( isset( $room0['bookingTypes'] ) && is_array( $room0['bookingTypes'] ) && ! empty( $room0['bookingTypes'] ) ) {
+			return $room0['bookingTypes'][0];
+		}
+
+		if ( isset( $room0['booking_types'] ) && is_array( $room0['booking_types'] ) && ! empty( $room0['booking_types'] ) ) {
+			return $room0['booking_types'][0];
+		}
+
+		// Fallback: return the room config itself (best-effort).
+		return $room0;
+	}
+
+	/**
+	 * Best-effort extraction of booking/pricing fields from the Beds24 booking config.
+	 * Returns null values if not found.
+	 *
+	 * @param array|null $booking_config
+	 * @return array<string, string|null>
+	 */
+	private function extract_booking_pricing_fields( $booking_config ) {
+		if ( empty( $booking_config ) || ! is_array( $booking_config ) ) {
+			return [];
+		}
+
+		$pricing = [];
+		if ( isset( $booking_config['pricing'] ) && is_array( $booking_config['pricing'] ) ) {
+			$pricing = $booking_config['pricing'];
+		}
+
+		// Helper to pick first existing scalar value.
+		$first_scalar = function ( array $arr, array $keys ) {
+			foreach ( $keys as $k ) {
+				if ( isset( $arr[ $k ] ) && $arr[ $k ] !== '' && ! is_array( $arr[ $k ] ) ) {
+					return $arr[ $k ];
+				}
+			}
+			return null;
+		};
+
+		// Helper to normalize yes/no values.
+		$to_yes_no = function ( $value ) {
+			if ( is_bool( $value ) ) {
+				return $value ? 'yes' : 'no';
+			}
+			$v = strtolower( trim( (string) $value ) );
+			if ( in_array( $v, [ '1', 'true', 'yes', 'y' ], true ) ) {
+				return 'yes';
+			}
+			if ( in_array( $v, [ '0', 'false', 'no', 'n' ], true ) ) {
+				return 'no';
+			}
+			return null;
+		};
+
+		$weekend_days = null;
+		$raw_weekend_days = $first_scalar( $booking_config, [ 'weekendDays', 'weekend_days', 'weekendDay' ] );
+		if ( $raw_weekend_days !== null ) {
+			if ( is_array( $raw_weekend_days ) ) {
+				$days = array_map( 'strtolower', $raw_weekend_days );
+				if ( in_array( 'saturday', $days, true ) && in_array( 'sunday', $days, true ) ) {
+					$weekend_days = 'sat_sun';
+				} elseif ( in_array( 'saturday', $days, true ) ) {
+					$weekend_days = 'sat';
+				} elseif ( in_array( 'sunday', $days, true ) ) {
+					$weekend_days = 'sun';
+				}
+			} else {
+				$s = strtolower( (string) $raw_weekend_days );
+				$has_sat = strpos( $s, 'sat' ) !== false;
+				$has_sun = strpos( $s, 'sun' ) !== false;
+				if ( $has_sat && $has_sun ) {
+					$weekend_days = 'sat_sun';
+				} elseif ( $has_sat ) {
+					$weekend_days = 'sat';
+				} elseif ( $has_sun ) {
+					$weekend_days = 'sun';
+				}
+			}
+		}
+
+		// Base price: try booking config first then pricing.
+		$base_price = $first_scalar( $booking_config, [ 'price', 'unitPrice', 'unit_price', 'basePrice', 'base_price' ] );
+		if ( $base_price === null && ! empty( $pricing ) ) {
+			$base_price = $first_scalar( $pricing, [ 'price', 'unitPrice', 'unit_price', 'basePrice', 'base_price' ] );
+		}
+
+		// Weekend unit price
+		$weekend_unit_price = $first_scalar( $booking_config, [ 'weekendUnitPrice', 'weekend_unit_price', 'weekendPrice', 'weekend_price' ] );
+		if ( $weekend_unit_price === null && ! empty( $pricing ) ) {
+			$weekend_unit_price = $first_scalar( $pricing, [ 'weekendUnitPrice', 'weekend_unit_price', 'weekendPrice', 'weekend_price' ] );
+		}
+
+		// Weekly / Monthly long-term pricing
+		$weekly_unit_price = $first_scalar( $booking_config, [ 'weeklyUnitPrice', 'weekly_unit_price', 'weeklyPrice', 'weekly_price' ] );
+		if ( $weekly_unit_price === null && ! empty( $pricing ) ) {
+			$weekly_unit_price = $first_scalar( $pricing, [ 'weeklyUnitPrice', 'weekly_unit_price', 'weeklyPrice', 'weekly_price' ] );
+		}
+
+		$monthly_unit_price = $first_scalar( $booking_config, [ 'monthlyUnitPrice', 'monthly_unit_price', 'monthlyPrice', 'monthly_price' ] );
+		if ( $monthly_unit_price === null && ! empty( $pricing ) ) {
+			$monthly_unit_price = $first_scalar( $pricing, [ 'monthlyUnitPrice', 'monthly_unit_price', 'monthlyPrice', 'monthly_price' ] );
+		}
+
+		// Labels
+		$after_price_label = $first_scalar( $booking_config, [ 'afterPriceLabel', 'after_price_label', 'unitLabelAfterPrice', 'unit_label_after_price', 'afterLabel' ] );
+		if ( $after_price_label === null && ! empty( $pricing ) ) {
+			$after_price_label = $first_scalar( $pricing, [ 'afterPriceLabel', 'after_price_label', 'unitLabelAfterPrice', 'unit_label_after_price', 'afterLabel' ] );
+		}
+
+		// Booking type
+		$booking_type = $first_scalar( $booking_config, [ 'bookingType', 'booking_type', 'type', 'name' ] );
+
+		// Instant booking
+		$instant_booking_raw = $first_scalar( $booking_config, [ 'instantBooking', 'instant_booking', 'isInstantBooking', 'instantBookingEnabled' ] );
+		$instant_booking = $to_yes_no( $instant_booking_raw );
+
+		// Additional guests
+		$allow_additional_guests_raw = $first_scalar( $booking_config, [ 'allowAdditionalGuests', 'allow_additional_guests', 'additionalGuestsEnabled' ] );
+		$allow_additional_guests = $to_yes_no( $allow_additional_guests_raw );
+
+		$additional_guest_price = $first_scalar( $booking_config, [ 'additionalGuestPrice', 'additional_guest_price', 'extraGuestPrice', 'extra_guest_price' ] );
+		if ( $additional_guest_price === null && ! empty( $pricing ) ) {
+			$additional_guest_price = $first_scalar( $pricing, [ 'additionalGuestPrice', 'additional_guest_price', 'extraGuestPrice', 'extra_guest_price' ] );
+		}
+
+		$additional_guests_allowed_raw = $first_scalar( $booking_config, [ 'additionalGuestsAllowed', 'additional_guests_allowed', 'maxAdditionalGuests', 'max_additional_guests' ] );
+
+		return array_filter(
+			[
+				'beds24_booking_type'              => $booking_type !== null ? (string) $booking_type : null,
+				'beds24_instant_booking'          => $instant_booking,
+				'beds24_after_price_label'       => $after_price_label !== null ? (string) $after_price_label : null,
+				'beds24_price'                    => $base_price !== null ? (string) $base_price : null,
+				'beds24_weekend_unit_price'      => $weekend_unit_price !== null ? (string) $weekend_unit_price : null,
+				'beds24_weekend_days'            => $weekend_days,
+				'beds24_weekly_unit_price'       => $weekly_unit_price !== null ? (string) $weekly_unit_price : null,
+				'beds24_monthly_unit_price'      => $monthly_unit_price !== null ? (string) $monthly_unit_price : null,
+				'beds24_allow_additional_guests' => $allow_additional_guests,
+				'beds24_additional_guest_price' => $additional_guest_price !== null ? (string) $additional_guest_price : null,
+				'beds24_additional_guests_allowed' => $additional_guests_allowed_raw !== null ? (string) $additional_guests_allowed_raw : null,
+			],
+			function ( $v ) {
+				return $v !== null;
+			}
+		);
 	}
 
 	/**
@@ -197,6 +475,119 @@ class Beds24_Sync
 	}
 
 	/**
+	 * Sync images for a single listing/post.
+	 *
+	 * When $force_replace is true, all currently associated images are deleted and replaced
+	 * with the latest ones returned by Beds24.
+	 *
+	 * @param int  $post_id
+	 * @param bool $force_replace
+	 * @return bool
+	 */
+	public function sync_images_for_listing( $post_id, $force_replace = false ) {
+		$post_id = absint( $post_id );
+		if ( $post_id <= 0 ) {
+			return false;
+		}
+
+		if ( ! function_exists( 'media_sideload_image' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/media.php';
+			require_once ABSPATH . 'wp-admin/includes/file.php';
+			require_once ABSPATH . 'wp-admin/includes/image.php';
+		}
+
+		$property_id = absint( get_post_meta( $post_id, 'beds24_property_id', true ) );
+		if ( $property_id <= 0 ) {
+			return false;
+		}
+
+		$api = new Beds24_API();
+		$response = $api->get_properties();
+
+		if ( is_wp_error( $response ) || empty( $response['data'] ) ) {
+			return false;
+		}
+
+		$property = null;
+		foreach ( $response['data'] as $p ) {
+			if ( isset( $p['id'] ) && absint( $p['id'] ) === $property_id ) {
+				$property = $p;
+				break;
+			}
+		}
+
+		if ( empty( $property ) || empty( $property['pictures'] ) || ! is_array( $property['pictures'] ) ) {
+			return true;
+		}
+
+		$property_name = isset( $property['name'] ) ? $property['name'] : 'Beds24 Property';
+
+		if ( $force_replace ) {
+			$old_saved_images = get_post_meta( $post_id, 'beds24_saved_images', true );
+			if ( ! is_array( $old_saved_images ) ) {
+				$old_saved_images = array();
+			}
+
+			// Remove featured image reference first (we may delete its attachment next).
+			delete_post_thumbnail( $post_id );
+
+			foreach ( $old_saved_images as $pic_url => $attachment_id ) {
+				$attachment_id = absint( $attachment_id );
+				if ( $attachment_id > 0 ) {
+					// Delete the attachment files too. These were downloaded for this listing.
+					wp_delete_attachment( $attachment_id, true );
+				}
+			}
+
+			// Clear media mapping so the re-download rebuilds it.
+			update_post_meta( $post_id, 'beds24_saved_images', array() );
+			delete_post_meta( $post_id, 'beds24_manually_uploaded_attachment_ids' );
+		}
+
+		$saved_images = array();
+		$existing_saved_images = get_post_meta( $post_id, 'beds24_saved_images', true );
+		if ( ! is_array( $existing_saved_images ) ) {
+			$existing_saved_images = array();
+		}
+
+		foreach ( $property['pictures'] as $index => $pic ) {
+			if ( empty( $pic['url'] ) ) {
+				continue;
+			}
+
+			$pic_url = (string) $pic['url'];
+
+			// If not forced, keep already-downloaded URLs.
+			if ( ! $force_replace && array_key_exists( $pic_url, $existing_saved_images ) ) {
+				$attachment_id = absint( $existing_saved_images[ $pic_url ] );
+				if ( $attachment_id > 0 ) {
+					$saved_images[ $pic_url ] = $attachment_id;
+					if ( $index === 0 ) {
+						set_post_thumbnail( $post_id, $attachment_id );
+					}
+				}
+				continue;
+			}
+
+			$attachment_id = media_sideload_image( $pic_url, $post_id, $property_name . ' Image', 'id' );
+			if ( is_wp_error( $attachment_id ) ) {
+				continue;
+			}
+
+			$attachment_id = absint( $attachment_id );
+			if ( $attachment_id > 0 ) {
+				$saved_images[ $pic_url ] = $attachment_id;
+				if ( $index === 0 ) {
+					set_post_thumbnail( $post_id, $attachment_id );
+				}
+			}
+		}
+
+		update_post_meta( $post_id, 'beds24_saved_images', $saved_images );
+		return true;
+	}
+
+	/**
 	 * Sync Availability / Inventory and store as metadata
 	 */
 	public function sync_availability()
@@ -243,6 +634,9 @@ class Beds24_Sync
 			// Store it against the post as a cached snapshot
 			update_post_meta($post_id, 'beds24_availability_cache', $availability_data);
 			update_post_meta($post_id, 'beds24_availability_last_sync', time());
+
+			// Also store property-level booked/unavailable dates.
+			$this->update_availability_for_listing( $post_id, false );
 		}
 
 		return true;

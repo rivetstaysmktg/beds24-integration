@@ -9,12 +9,9 @@ class Beds24_API
 	private $api_key;
 	private $api_url = 'https://api.beds24.com/v2/';
 
-	private $invite_code;
-
 	public function __construct()
 	{
-		$this->api_key = get_option('beds24_api_key'); // Legacy fallback
-		$this->invite_code = get_option('beds24_invite_code');
+		$this->api_key = get_option('beds24_api_key');
 	}
 
 	/**
@@ -23,7 +20,6 @@ class Beds24_API
 	private function get_valid_token()
 	{
 		$token = get_option('beds24_access_token');
-
 		$expires = get_option('beds24_token_expires');
 
 		// Check if token exists and is valid for at least 5 more minutes
@@ -31,129 +27,70 @@ class Beds24_API
 			return $token;
 		}
 
-
-		// Token is missing or expired, attempt to refresh
-		$refreshed_token = $this->refresh_access_token();
-
-		if ($refreshed_token) {
-			return $refreshed_token;
+		// Token is missing or expired, we need to authenticate
+		$api_key = get_option('beds24_api_key'); // This could be an Invite Code or a Refresh Token
+		if (empty($api_key)) {
+			// Fallback to the hardcoded token you provided if the settings page isn't filled out
+			$api_key = 'xQN/fUNBFprp960EA4d7i5pSBOi6eefjPITRvTazj0IAcX9kIkSBdWvMIlQckygaderqF59Rj8BToXN/uvBXQ+n78mTRco1Ih3JPr32L29RnrglTufFW6unraPFqzAZT77aFb2HPCaIxGQU+VmIrB7nqIEZEf1dW0+R1KLGXmC0=';
 		}
 
-		// If refresh fails, attempt setup with Invite Code
-		return $this->setup_new_tokens();
-	}
-
-	/**
-	 * Refreshes the access token using the rotated refresh tokens.
-	 */
-	private function refresh_access_token()
-	{
-		$index = (int)get_option('beds24_token_index', 0);
-		$refresh_tokens = get_option('beds24_refresh_tokens', array());
-		$setting_refresh = get_option('beds24_refresh_token');
-
-		// Ensure we have an array for rotation
-		if (!is_array($refresh_tokens)) {
-			$refresh_tokens = array();
-		}
-
-		// Sync with the setting if present (it acts as the primary refresh token at index 0)
-		if (!empty($setting_refresh)) {
-			$refresh_tokens[0] = $setting_refresh;
-		}
-		elseif (empty($refresh_tokens[0]) && !empty($this->api_key)) {
-			// Legacy fallback for index 0
-			$refresh_tokens[0] = $this->api_key;
-		}
-
-		// Rotation logic: Increment and wrap around (0-3)
-		$index = ($index + 1) > 3 ? 0 : ($index + 1);
-		update_option('beds24_token_index', $index);
-
-		$refresh_token = isset($refresh_tokens[$index]) ? $refresh_tokens[$index] : '';
-
-		if (empty($refresh_token) && $index !== 0) {
-			// Fallback to index 0 if the current indexed token is empty
-			$refresh_token = isset($refresh_tokens[0]) ? $refresh_tokens[0] : '';
-		}
-
-		if (empty($refresh_token)) {
-			return false;
-		}
-
+		// First, try using it as a Refresh Token
 		$url = $this->api_url . 'authentication/token';
 		$args = array(
 			'method' => 'GET',
 			'headers' => array(
-				'accept' => 'application/json',
-				'refreshToken' => $refresh_token,
+				'refreshToken' => $api_key,
+				'Content-Type' => 'application/json',
 			),
 			'timeout' => 45,
-			'sslverify' => false,
+			'sslverify' => false, // Added to prevent local cURL SSL errors
 		);
 
 		$response = wp_remote_request($url, $args);
 
-		if (is_wp_error($response)) {
-			return false;
+		if (!is_wp_error($response)) {
+			$response_code = wp_remote_retrieve_response_code($response);
+			if ($response_code < 400) {
+				$body = json_decode(wp_remote_retrieve_body($response), true);
+				if (isset($body['token']) && isset($body['expiresIn'])) {
+					update_option('beds24_access_token', $body['token']);
+					update_option('beds24_token_expires', time() + $body['expiresIn']);
+					return $body['token'];
+				}
+			}
 		}
 
-		$body = json_decode(wp_remote_retrieve_body($response), true);
-
-		if (isset($body['token']) && isset($body['expiresIn'])) {
-			update_option('beds24_access_token', $body['token']);
-			update_option('beds24_token_expires', time() + $body['expiresIn']);
-			return $body['token'];
-		}
-
-		return false;
-	}
-
-	/**
-	 * Sets up new tokens using the Invite Code.
-	 */
-	private function setup_new_tokens()
-	{
-		if (empty($this->invite_code)) {
-			return false;
-		}
-
-		$url = $this->api_url . 'authentication/setup';
-		$args = array(
+		// If we reach here, the above failed. This means either the token is invalid, or it's an Invite Code.
+		// Let's attempt to use it as an Invite Code at /authentication/setup
+		$setup_url = $this->api_url . 'authentication/setup';
+		$setup_args = array(
 			'method' => 'GET',
 			'headers' => array(
-				'accept' => 'application/json',
-				'code' => $this->invite_code,
+				'code' => $api_key,
+				'Content-Type' => 'application/json',
 			),
 			'timeout' => 45,
 			'sslverify' => false,
 		);
 
-		$response = wp_remote_request($url, $args);
+		$setup_response = wp_remote_request($setup_url, $setup_args);
 
-		if (is_wp_error($response)) {
-			return false;
-		}
+		if (!is_wp_error($setup_response)) {
+			$setup_code = wp_remote_retrieve_response_code($setup_response);
+			if ($setup_code < 400) {
+				$setup_body = json_decode(wp_remote_retrieve_body($setup_response), true);
+				if (isset($setup_body['token']) && isset($setup_body['refreshToken']) && isset($setup_body['expiresIn'])) {
+					// We successfully exchanged the Invite Code for a Refresh Token and Access Token!
+					// Crucial: Overwrite the settings option with the NEW Refresh Token so it works going forward.
+					update_option('beds24_api_key', $setup_body['refreshToken']);
 
-		$body = json_decode(wp_remote_retrieve_body($response), true);
+					// Save the access token
+					update_option('beds24_access_token', $setup_body['token']);
+					update_option('beds24_token_expires', time() + $setup_body['expiresIn']);
 
-
-		if (isset($body['token']) && isset($body['refreshToken']) && isset($body['expiresIn'])) {
-			// Success! Store the new refresh token at index 0 and update the setting
-			$refresh_tokens = get_option('beds24_refresh_tokens', array());
-			$refresh_tokens[0] = $body['refreshToken'];
-
-			update_option('beds24_refresh_tokens', $refresh_tokens);
-			update_option('beds24_refresh_token', $body['refreshToken']); // Update setting field
-			update_option('beds24_token_index', 0); // Reset index to 0
-
-
-
-			// Save the access token
-			update_option('beds24_access_token', $body['token']);
-			update_option('beds24_token_expires', time() + $body['expiresIn']);
-
-			return $body['token'];
+					return $setup_body['token'];
+				}
+			}
 		}
 
 		return false;
@@ -165,9 +102,8 @@ class Beds24_API
 	private function request($endpoint, $method = 'GET', $body = null)
 	{
 		$token = $this->get_valid_token();
-
 		if (empty($token)) {
-			return new WP_Error('missing_token', 'Could not obtain a valid Beds24 token. Please check your Invite Code and Refresh Tokens.');
+			return new WP_Error('missing_token', 'Could not obtain a valid Beds24 token. Please check your Refresh Token in settings.');
 		}
 
 		$url = $this->api_url . ltrim($endpoint, '/');
@@ -186,8 +122,6 @@ class Beds24_API
 		}
 
 		$response = wp_remote_request($url, $args);
-
-
 
 		if (is_wp_error($response)) {
 			return $response;
@@ -209,40 +143,11 @@ class Beds24_API
 	}
 
 	/**
-	 * Get properties list with pagination handling
+	 * Get properties list
 	 */
 	public function get_properties()
 	{
-		$all_properties = array();
-		$endpoint = 'properties?includeTexts=all&includePictures=true&includeOffers=true&includePriceRules=true&includeSearchCriteria=true&includeAllRooms=true&includeUnitDetails=true';
-
-		while ($endpoint) {
-
-			$result = $this->request($endpoint);
-			// echo "<pre>";
-			// print_r($result);
-			// echo "</pre>";
-			// exit;
-			if (is_wp_error($result)) {
-				return $result;
-			}
-
-			if (isset($result['data']) && is_array($result['data'])) {
-				$all_properties = array_merge($all_properties, $result['data']);
-			}
-
-			// Handle pagination
-			if (isset($result['pages']['nextPageExists']) && $result['pages']['nextPageExists'] && isset($result['pages']['nextPageLink'])) {
-				// Extract the endpoint relative to the base API URL
-				$next_link = $result['pages']['nextPageLink'];
-				$endpoint = str_replace($this->api_url, '', $next_link);
-			}
-			else {
-				$endpoint = false;
-			}
-		}
-
-		return $all_properties;
+		return $this->request('properties');
 	}
 
 	/**
@@ -259,6 +164,30 @@ class Beds24_API
 		);
 
 		return $this->request('availability', 'POST', $body);
+	}
+
+	/**
+	 * Property-level availability (rooms availability aggregated by propertyId).
+	 *
+	 * This matches the Beds24 endpoint used by your snippet:
+	 * /inventory/rooms/availability/?startDate=...&endDate=...&propertyId=...
+	 *
+	 * @param int    $property_id
+	 * @param string $startDate Y-m-d
+	 * @param string $endDate   Y-m-d
+	 * @return array|WP_Error
+	 */
+	public function get_property_rooms_availability( $property_id, $startDate, $endDate ) {
+		$property_id = absint( $property_id );
+		if ( $property_id <= 0 ) {
+			return new WP_Error( 'invalid_property_id', 'Invalid Beds24 property id.' );
+		}
+
+		$startDate = sanitize_text_field( $startDate );
+		$endDate   = sanitize_text_field( $endDate );
+
+		$endpoint = 'inventory/rooms/availability/?startDate=' . rawurlencode( $startDate ) . '&endDate=' . rawurlencode( $endDate ) . '&propertyId=' . $property_id;
+		return $this->request( $endpoint, 'GET' );
 	}
 
 	/**

@@ -22,6 +22,7 @@ require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-settings.php';
 require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-api.php';
 require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-post-type.php';
 require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-sync.php';
+require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-meta-boxes.php';
 require_once BEDS24_PLUGIN_DIR . 'includes/class-beds24-frontend.php';
 
 /**
@@ -37,6 +38,9 @@ function beds24_integration_init()
 
 	// Initialize Sync
 	new Beds24_Sync();
+
+	// Initialize Meta Boxes
+	new Beds24_Meta_Boxes();
 
 	// Initialize Frontend (AJAX/Shortcodes)
 	new Beds24_Frontend();
